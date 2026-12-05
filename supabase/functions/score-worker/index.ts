@@ -5,7 +5,7 @@
 // Each debate is judged twice (labels A/B, then swapped) to catch side bias.
 import Anthropic from "@anthropic-ai/sdk";
 import { adminClient, anthropicClient, json } from "../_shared/clients.ts";
-import { escapeForPrompt } from "../_shared/rounds.ts";
+import { escapeForPrompt, ROUNDS } from "../_shared/rounds.ts";
 import { JUDGE_MODEL, JUDGE_SCHEMA, JUDGE_SYSTEM_PROMPT, PROMPT_VERSION } from "./prompt.ts";
 
 const CRITERIA = ["evidence", "logic", "responsiveness", "clarity", "civility"] as const;
@@ -17,8 +17,6 @@ type JudgeOutput = { debater_a: DebaterResult; debater_b: DebaterResult };
 const CLAIM_LIMIT = 20;
 const MAX_ATTEMPTS = 3;
 const SWAP_TOLERANCE = 1; // flag for review if a criterion moves more than this between runs
-
-const ROUND_TAGS = ["opening", "rebuttal", "cross-question-ask", "cross-question-answer", "steelman", "closing"];
 
 const supabase = adminClient();
 const anthropic = anthropicClient();
@@ -107,7 +105,7 @@ async function writeScores(
     console.error(`[${d.id}] writing scores failed`, error);
     return;
   }
-  // TODO(Phase 2): Glicko-2 rating exchange and peer steelman / good-faith ratings.
+  // TODO(Phase 2): Glicko-2 rating exchange and peer fair-summary / good-faith ratings.
   await supabase.from("debates").update({ status: "scored", judge_batch_id: null }).eq("id", d.id);
 }
 
@@ -131,7 +129,7 @@ function combine(debateId: string, userId: string, first: DebaterResult, second:
     user_id: userId,
     rubric_json: rubric,
     argument_score: argumentScore,
-    total: argumentScore, // Phase 2 adds steelman (25) and good faith (15)
+    total: argumentScore, // Phase 2 adds fair-summary accuracy (25) and good faith (15)
     flagged_for_review: flagged,
     model: JUDGE_MODEL,
     prompt_version: PROMPT_VERSION,
@@ -218,7 +216,7 @@ function judgeRequest(customId: string, t: Transcript, swapped: boolean): Anthro
   const turnLines = [...t.turns]
     .sort((x, y) => x.round - y.round || labelFor(x.author).localeCompare(labelFor(y.author)))
     .map((turn) =>
-      `<turn round="${ROUND_TAGS[turn.round]}" speaker="${labelFor(turn.author)}">${escapeForPrompt(turn.body)}</turn>`
+      `<turn round="${ROUNDS[turn.round].tag}" speaker="${labelFor(turn.author)}">${escapeForPrompt(turn.body)}</turn>`
     );
 
   const transcript = [

@@ -8,7 +8,7 @@ void main() {
     expect(countWords('one  two\nthree'), 3);
   });
 
-  test('six rounds with plan word limits', () {
-    expect(rounds.map((r) => r.wordLimit), [250, 200, 100, 100, 100, 150]);
+  test('nine steps with plan word limits', () {
+    expect(rounds.map((r) => r.wordLimit), [250, 200, 200, 100, 100, 100, 100, 100, 150]);
   });
 }

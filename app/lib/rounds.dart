@@ -1,18 +1,29 @@
-// Mirrors supabase/functions/_shared/rounds.ts. Index = debates.current_round.
+// Mirrors supabase/functions/_shared/rounds.ts and step_actor() in the migration.
+// Index = debates.current_round / turns.round.
+
+/// Who writes a step: both sides at once (blind), or only FOR (a) / AGAINST (b).
+enum Actor { both, a, b }
+
 class RoundInfo {
-  const RoundInfo(this.label, this.wordLimit, this.prompt);
+  const RoundInfo(this.label, this.wordLimit, this.who, this.prompt);
   final String label;
   final int wordLimit;
+  final Actor who;
   final String prompt;
+
+  bool isMyTurn({required bool iAmA}) => who == Actor.both || who == (iAmA ? Actor.a : Actor.b);
 }
 
 const rounds = [
-  RoundInfo('Opening', 250, 'Make your case. Your opponent can\'t see this until they submit theirs.'),
-  RoundInfo('Rebuttal', 200, 'Respond to your opponent\'s opening.'),
-  RoundInfo('Cross-question: ask', 100, 'Ask your opponent one question.'),
-  RoundInfo('Cross-question: answer', 100, 'Answer the question your opponent asked you.'),
-  RoundInfo('Steelman', 100, 'Summarize your opponent\'s position as fairly and strongly as you can.'),
-  RoundInfo('Closing', 150, 'Make your closing argument.'),
+  RoundInfo('Opening', 250, Actor.both, 'Make your case. Your opponent won\'t see it until they\'ve written theirs.'),
+  RoundInfo('Rebuttal', 200, Actor.a, 'Take on the strongest points in their opening.'),
+  RoundInfo('Rebuttal', 200, Actor.b, 'Take on their opening and the rebuttal they just wrote.'),
+  RoundInfo('Question', 100, Actor.a, 'Ask one question that gets at the weak spot in their case.'),
+  RoundInfo('Answer', 100, Actor.b, 'Answer their question directly, then add anything that helps your case.'),
+  RoundInfo('Question', 100, Actor.b, 'Ask one question that gets at the weak spot in their case.'),
+  RoundInfo('Answer', 100, Actor.a, 'Answer their question directly, then add anything that helps your case.'),
+  RoundInfo('Fair summary', 100, Actor.both, 'Sum up their position as fairly and strongly as they would. They won\'t see it until they\'ve written theirs.'),
+  RoundInfo('Closing', 150, Actor.both, 'Make your final case. Your opponent won\'t see it until they\'ve written theirs.'),
 ];
 
 int countWords(String text) {

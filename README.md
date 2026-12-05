@@ -21,7 +21,7 @@ supabase/
 
 ## How a debate works
 
-Rounds (index = `debates.current_round`): opening 250 words, rebuttal 200, cross-question ask 100, cross-question answer 100, steelman 100, closing 150. Every round is written blind: RLS hides the opponent's turn until both have submitted. After the closing round the debate goes to `awaiting_score`. `score-worker` submits it to the Claude Batches API, then on a later run writes `scores` and marks it `scored`.
+Nine steps (index = `debates.current_round`): both write an opening blind (250 words); then one at a time, FOR's rebuttal and AGAINST's rebuttal (200 each), FOR asks and AGAINST answers, AGAINST asks and FOR answers (100 each); then both write a fair summary of the other's view (100) and a closing (150), blind. RLS hides the opponent's turn for a step until that step advances. After the closing the debate goes to `awaiting_score`. `score-worker` submits it to the Claude Batches API, then on a later run writes `scores` and marks it `scored`.
 
 Clients cannot insert into `turns`, `debates` or `scores`. Writes go through `submit-turn` (service role) or security-definer SQL functions.
 
@@ -47,6 +47,18 @@ Sign up two accounts (use two browsers, or one browser plus a simulator), start 
 curl -X POST http://127.0.0.1:54421/functions/v1/score-worker -H "x-cron-secret: dev-secret"
 ```
 
+## Moderation tests
+
+`supabase/functions/submit-turn/moderation_cases.ts` lists example turns that should post or be blocked. After changing moderation (`moderation.ts`), run them through the real moderation code (about a tenth of a cent per run):
+
+```bash
+cd supabase/functions
+deno run --env-file=.env --allow-env --allow-net --allow-read \
+  --config submit-turn/deno.json submit-turn/moderation_eval.ts --runs 3
+```
+
+When moderation gets a turn wrong, add it as a case first, then fix the prompt until everything passes.
+
 ## Deploying
 
 ```bash
@@ -66,4 +78,4 @@ Then run `supabase/cron.sql` in the SQL editor.
 
 ## Not built yet (Phase 2+)
 
-Stance questionnaire, matching queue (`match_requests` table exists), Glicko-2 ratings, peer steelman and good-faith ratings (score columns exist, totals are currently out of 60), forfeits on missed 24-hour deadlines, email notifications, report/block UI, strikes, label-swap gold set.
+Stance questionnaire, matching queue (`match_requests` table exists), Glicko-2 ratings, peer ratings of fair-summary accuracy and good faith (score columns exist, totals are currently out of 60), forfeits on missed 24-hour deadlines, email notifications, report/block UI, strikes, label-swap gold set.
