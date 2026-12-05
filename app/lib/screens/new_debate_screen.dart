@@ -149,7 +149,7 @@ class _NewDebateScreenState extends State<NewDebateScreen> {
             for (final issue in snap.data!)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
-                child: _ChoiceCard(
+                child: ChoiceCard(
                   selected: _issue?['id'] == issue['id'],
                   onTap: () => setState(() {
                     _issue = issue;
@@ -181,7 +181,7 @@ class _NewDebateScreenState extends State<NewDebateScreen> {
         for (final isFor in [true, false])
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
-            child: _ChoiceCard(
+            child: ChoiceCard(
               selected: _isFor == isFor,
               color: sideColor(isFor: isFor),
               onTap: () => setState(() {
@@ -278,32 +278,6 @@ class _NewDebateScreenState extends State<NewDebateScreen> {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _ChoiceCard extends StatelessWidget {
-  const _ChoiceCard({required this.selected, required this.onTap, required this.child, this.color});
-  final bool selected;
-  final VoidCallback onTap;
-  final Widget child;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final accent = color ?? scheme.primary;
-    return Card(
-      color: selected ? accent.withValues(alpha: 0.08) : null,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: selected ? accent : scheme.outlineVariant, width: selected ? 2 : 1),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(padding: const EdgeInsets.all(14), child: child),
       ),
     );
   }

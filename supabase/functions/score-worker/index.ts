@@ -1,5 +1,6 @@
 // score-worker: called by pg_cron every minute.
-//   1. Collect results from judge batches that have finished, write scores.
+//   1. Collect results from judge batches that have finished, write scores, then
+//      finalize_debate (SQL) exchanges ratings and marks the debate scored.
 //   2. Retry debates stuck in 'scoring' without a batch.
 //   3. Claim debates awaiting a score and submit one batch for them.
 // Each debate is judged twice (labels A/B, then swapped) to catch side bias.
@@ -8,8 +9,10 @@ import { adminClient, anthropicClient, json } from "../_shared/clients.ts";
 import { escapeForPrompt, ROUNDS } from "../_shared/rounds.ts";
 import { JUDGE_MODEL, JUDGE_SCHEMA, JUDGE_SYSTEM_PROMPT, PROMPT_VERSION } from "./prompt.ts";
 
+// Argument criteria (75 of the 100 points) plus the fair summary (25), all scored by the judge.
 const CRITERIA = ["evidence", "logic", "responsiveness", "clarity", "civility"] as const;
-type Criterion = (typeof CRITERIA)[number];
+const ALL_CRITERIA = [...CRITERIA, "fair_summary"] as const;
+type Criterion = (typeof ALL_CRITERIA)[number];
 type CriterionResult = { reasoning: string; score: number };
 type DebaterResult = Record<Criterion, CriterionResult> & { feedback: string };
 type JudgeOutput = { debater_a: DebaterResult; debater_b: DebaterResult };
@@ -105,31 +108,36 @@ async function writeScores(
     console.error(`[${d.id}] writing scores failed`, error);
     return;
   }
-  // TODO(Phase 2): Glicko-2 rating exchange and peer fair-summary / good-faith ratings.
-  await supabase.from("debates").update({ status: "scored", judge_batch_id: null }).eq("id", d.id);
+  // finalize_debate exchanges ratings and marks the debate scored.
+  await supabase.from("debates").update({ judge_batch_id: null }).eq("id", d.id);
+  const { error: finalizeError } = await supabase.rpc("finalize_debate", { p_debate_id: d.id });
+  if (finalizeError) console.error(`[${d.id}] finalize failed`, finalizeError);
 }
 
 function combine(debateId: string, userId: string, first: DebaterResult, second: DebaterResult) {
   const clamp = (n: number) => Math.min(10, Math.max(1, Math.round(n)));
   let flagged = false;
   const rubric: Record<string, unknown> = {};
-  let sum = 0;
-  for (const c of CRITERIA) {
+  const avg: Partial<Record<Criterion, number>> = {};
+  for (const c of ALL_CRITERIA) {
     const a = clamp(first[c].score);
     const b = clamp(second[c].score);
     if (Math.abs(a - b) > SWAP_TOLERANCE) flagged = true;
-    const avg = (a + b) / 2;
-    sum += avg;
-    rubric[c] = { score: avg, runs: [a, b], reasoning: first[c].reasoning };
+    avg[c] = (a + b) / 2;
+    rubric[c] = { score: avg[c], runs: [a, b], reasoning: first[c].reasoning };
   }
   rubric.feedback = first.feedback;
-  const argumentScore = Math.round((sum / (CRITERIA.length * 10)) * 60 * 10) / 10;
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  const argumentSum = CRITERIA.reduce((s, c) => s + avg[c]!, 0);
+  const argumentScore = round1((argumentSum / (CRITERIA.length * 10)) * 75);
+  const fairSummary = round1((avg.fair_summary! / 10) * 25);
   return {
     debate_id: debateId,
     user_id: userId,
     rubric_json: rubric,
     argument_score: argumentScore,
-    total: argumentScore, // Phase 2 adds fair-summary accuracy (25) and good faith (15)
+    fair_summary: fairSummary,
+    total: round1(argumentScore + fairSummary),
     flagged_for_review: flagged,
     model: JUDGE_MODEL,
     prompt_version: PROMPT_VERSION,

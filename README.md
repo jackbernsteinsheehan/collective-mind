@@ -71,6 +71,15 @@ supabase functions deploy score-worker
 
 Then run `supabase/cron.sql` in the SQL editor.
 
+## Matching and scoring
+
+- **Find a debate:** pick a statement and a side (saved as your stance), or "Match me on anything", which uses every statement you've taken a side on (add more under Your views). Stances are private.
+- **Matching** (`request_match` / `run_matching` in the Phase 2 migration): opposite sides, not blocked, no queue rematch within `rematch_cooldown` (7 days), rating gap within 100 points plus 100 per minute waited. pg_cron re-runs it every minute.
+- **Score out of 100, all from the AI judge:** 75 for argument quality (five criteria) + 25 for the fair summary. Results appear as soon as the judge is done. After the closing, each debater can rate the opponent's fair summary and good faith (1–5) for 24 hours; those ratings never change scores. Good faith feeds matching.
+- **Rating:** Glicko-2, starting at 1500, updated when results are final.
+- **Local testing with two accounts:** turn off the rematch cooldown with
+  `docker exec -i supabase_db_collective-mind psql -U postgres -c "update public.settings set value='0' where key='rematch_cooldown';"`
+
 ## Models
 
 - Judge: `claude-sonnet-5-5`, structured JSON output, system prompt cached, Message Batches (50% cheaper). `model` and `prompt_version` are stored on every score. Bump `PROMPT_VERSION` in `score-worker/prompt.ts` on any prompt change.
@@ -78,4 +87,4 @@ Then run `supabase/cron.sql` in the SQL editor.
 
 ## Not built yet (Phase 2+)
 
-Stance questionnaire, matching queue (`match_requests` table exists), Glicko-2 ratings, peer ratings of fair-summary accuracy and good faith (score columns exist, totals are currently out of 60), forfeits on missed 24-hour deadlines, email notifications, report/block UI, strikes, label-swap gold set.
+Forfeits on missed 24-hour deadlines, email notifications, report/block UI, strikes, label-swap gold set, AI practice opponent, rematch requests.

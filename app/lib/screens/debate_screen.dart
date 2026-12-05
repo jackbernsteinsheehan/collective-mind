@@ -9,6 +9,9 @@ import '../widgets.dart';
 
 enum _SendState { sending, failed }
 
+/// Statuses in which peer ratings can be open (also limited to 24 hours after the closing).
+const _ratingStatuses = {'awaiting_score', 'scoring', 'scored'};
+
 class DebateScreen extends StatefulWidget {
   const DebateScreen({super.key, required this.debateId});
   final String debateId;
@@ -33,6 +36,14 @@ class _DebateScreenState extends State<DebateScreen> {
   String? _pendingText;
   _SendState? _pendingState;
   String? _sendError;
+
+  // Peer rating of the opponent, after the closing.
+  bool _rated = false;
+  int? _fairSummary;
+  int? _goodFaith;
+  final _reason = TextEditingController();
+  bool _ratingBusy = false;
+  String? _ratingError;
 
   @override
   void initState() {
@@ -63,6 +74,7 @@ class _DebateScreenState extends State<DebateScreen> {
   void dispose() {
     if (_channel != null) supabase.removeChannel(_channel!);
     _composer.dispose();
+    _reason.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -71,7 +83,7 @@ class _DebateScreenState extends State<DebateScreen> {
     try {
       final debate = await supabase
           .from('debates')
-          .select('id, status, current_round, deadline, user_a, user_b, issues(statement), '
+          .select('id, status, current_round, deadline, ratings_deadline, user_a, user_b, issues(statement), '
               'a:profiles!debates_user_a_fkey(handle), b:profiles!debates_user_b_fkey(handle)')
           .eq('id', widget.debateId)
           .single();
@@ -81,14 +93,21 @@ class _DebateScreenState extends State<DebateScreen> {
           .eq('debate_id', widget.debateId)
           .order('round')
           .order('submitted_at');
-      final scores = debate['status'] == 'scored'
+      final status = debate['status'] as String;
+      final scores = status == 'scored'
           ? await supabase.from('scores').select().eq('debate_id', widget.debateId)
           : <Map<String, dynamic>>[];
+      final rated = _ratingStatuses.contains(status) &&
+          (await supabase.from('peer_ratings').select('rater_id').eq('debate_id', widget.debateId).eq('rater_id', _me))
+              .isNotEmpty;
       if (!mounted) return;
       final firstLoad = _debate == null;
-      final newContent = turns.length > _turns.length || scores.length > _scores.length;
+      final newContent = turns.length > _turns.length ||
+          scores.length > _scores.length ||
+          (_debate != null && _debate!['status'] != status);
       setState(() {
         _debate = debate;
+        _rated = rated;
         _turns = List<Map<String, dynamic>>.from(turns);
         _scores = List<Map<String, dynamic>>.from(scores);
         _loadError = null;
@@ -229,6 +248,7 @@ class _DebateScreenState extends State<DebateScreen> {
                   ..._roundSection(r, iAmA: iAmA, opponent: opponent, showEmpty: r == current && _pendingText != null),
                 if (_pendingText != null) _turnBubble(_pendingText!, author: 'You', mine: true, state: _pendingState),
                 if (status == 'scored') _results(opponent),
+                if (_ratingOpen) _ratingCard(opponent),
               ],
             ),
           ),
@@ -352,6 +372,7 @@ class _DebateScreenState extends State<DebateScreen> {
     required String opponent,
   }) {
     if (status == 'scored') return const SizedBox.shrink();
+    if (_ratingOpen) return const SizedBox.shrink();
     if (status == 'active' && _pendingState == _SendState.sending) return const SizedBox.shrink();
     if (myTurn && _pendingText == null) return _composerBox(current);
     if (status == 'active' && _pendingText != null) return const SizedBox.shrink();
@@ -436,7 +457,7 @@ class _DebateScreenState extends State<DebateScreen> {
                 minLines: 3,
                 maxLines: 8,
                 textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(hintText: 'Write your turn. Links to sources are welcome.'),
+                decoration: const InputDecoration(hintText: 'Write your turn.'),
               ),
               const SizedBox(height: 8),
               Row(
@@ -463,6 +484,119 @@ class _DebateScreenState extends State<DebateScreen> {
     );
   }
 
+  /// The debate is over, you haven't rated your opponent, and the 24-hour window is still open.
+  bool get _ratingOpen {
+    final d = _debate;
+    if (d == null || _rated || !_ratingStatuses.contains(d['status'])) return false;
+    final deadline = DateTime.tryParse(d['ratings_deadline'] as String? ?? '');
+    return deadline != null && deadline.isAfter(DateTime.now());
+  }
+
+  Future<void> _submitRating() async {
+    setState(() {
+      _ratingBusy = true;
+      _ratingError = null;
+    });
+    try {
+      await supabase.rpc('submit_peer_rating', params: {
+        'p_debate_id': widget.debateId,
+        'p_fair_summary': _fairSummary,
+        'p_good_faith': _goodFaith,
+        'p_reason': _reason.text.trim(),
+      });
+      await _load();
+    } on PostgrestException catch (e) {
+      if (mounted) setState(() => _ratingError = e.message);
+    } finally {
+      if (mounted) setState(() => _ratingBusy = false);
+    }
+  }
+
+  /// After the closing: rate the opponent's fair summary of your view and their good faith.
+  Widget _ratingCard(String opponent) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final summary = _turns.where((t) => t['round'] == 7 && t['user_id'] != _me).firstOrNull;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 32),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Overline('Quick feedback'),
+              const SizedBox(height: 4),
+              Text('Rate $opponent', style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              Text(
+                'This doesn\'t change anyone\'s score; the judge decides that. It helps us match people well and see how debates are going.',
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 24),
+              Text('How well did $opponent sum up your view?', style: theme.textTheme.titleSmall),
+              if (summary != null) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text('"${summary['body']}"', style: theme.textTheme.bodyMedium?.copyWith(fontStyle: FontStyle.italic)),
+                ),
+              ],
+              const SizedBox(height: 12),
+              _ScaleRow(
+                value: _fairSummary,
+                low: 'Missed it',
+                high: 'Nailed it',
+                onChanged: (v) => setState(() => _fairSummary = v),
+              ),
+              const SizedBox(height: 24),
+              Text('Did $opponent argue in good faith?', style: theme.textTheme.titleSmall),
+              const SizedBox(height: 2),
+              Text('Honest, respectful, and engaging with your points.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+              const SizedBox(height: 12),
+              _ScaleRow(
+                value: _goodFaith,
+                low: 'Not at all',
+                high: 'Completely',
+                onChanged: (v) => setState(() => _goodFaith = v),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _reason,
+                maxLength: 500,
+                minLines: 1,
+                maxLines: 4,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: InputDecoration(
+                  labelText: 'Anything to add? (optional)',
+                  helperText: '$opponent won\'t see this.',
+                ),
+              ),
+              if (_ratingError != null) ...[const SizedBox(height: 12), ErrorBanner(_ratingError!)],
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: _fairSummary == null || _goodFaith == null || _ratingBusy ? null : _submitRating,
+                  child: _ratingBusy
+                      ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5))
+                      : const Text('Submit ratings'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _results(String opponent) {
     if (_scores.isEmpty) return const SizedBox.shrink();
     final theme = Theme.of(context);
@@ -481,7 +615,33 @@ class _DebateScreenState extends State<DebateScreen> {
       'responsiveness': 'Responsiveness',
       'clarity': 'Clarity',
       'civility': 'Civility',
+      'fair_summary': 'Fair summary',
     };
+
+    final hasPeer = mine['fair_summary'] != null;
+    final before = mine['rating_before'] as num?;
+    final after = mine['rating_after'] as num?;
+    final delta = before != null && after != null ? (after - before).round() : null;
+
+    String fmt(num n) => n == n.roundToDouble() ? n.toStringAsFixed(0) : n.toStringAsFixed(1);
+    Widget breakdownRow(String label, String detail, num points, int max) => Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label, style: theme.textTheme.titleSmall),
+                    Text(detail, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Text('${fmt(points)} / $max', style: theme.textTheme.titleSmall),
+            ],
+          ),
+        );
 
     Widget scoreColumn(String who, double score, bool highlight) => Expanded(
           child: Column(
@@ -516,13 +676,37 @@ class _DebateScreenState extends State<DebateScreen> {
                 scoreColumn(opponent, theirTotal, theirTotal >= myTotal),
               ]),
               Center(
-                child: Text('out of 60 for argument quality',
+                child: Text(hasPeer ? 'out of 100' : 'out of 60 for argument quality',
                     style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
               ),
+              if (delta != null) ...[
+                const SizedBox(height: 16),
+                Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      'Rating ${(mine['rating_before'] as num).round()} → ${(mine['rating_after'] as num).round()}  '
+                      '(${delta >= 0 ? '+' : '−'}${delta.abs()})',
+                      style: theme.textTheme.labelLarge,
+                    ),
+                  ),
+                ),
+              ],
+              if (hasPeer) ...[
+                const Divider(height: 40),
+                const Overline('How your score adds up'),
+                const SizedBox(height: 12),
+                breakdownRow('Argument quality', 'Scored by the AI judge', mine['argument_score'] as num, 75),
+                breakdownRow('Fair summary', 'Scored by the AI judge: how fairly you summed up $opponent\'s view', mine['fair_summary'] as num, 25),
+              ],
               const Divider(height: 40),
-              const Overline('Your scorecard'),
+              const Overline('The judge\'s scorecard'),
               const SizedBox(height: 12),
-              for (final entry in criteria.entries) ...[
+              for (final entry in criteria.entries.where((e) => rubric[e.key] != null)) ...[
                 Row(children: [
                   Expanded(child: Text(entry.value, style: theme.textTheme.titleSmall)),
                   Text('${rubric[entry.key]['score']} / 10', style: theme.textTheme.titleSmall),
@@ -568,6 +752,60 @@ class _DebateScreenState extends State<DebateScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 1–5 picker with captions under each end.
+class _ScaleRow extends StatelessWidget {
+  const _ScaleRow({required this.value, required this.low, required this.high, required this.onChanged});
+  final int? value;
+  final String low;
+  final String high;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Column(
+      children: [
+        Row(
+          children: [
+            for (var i = 1; i <= 5; i++) ...[
+              if (i > 1) const SizedBox(width: 8),
+              Expanded(
+                child: Material(
+                  color: value == i ? scheme.primary : scheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => onChanged(i),
+                    child: SizedBox(
+                      height: 44,
+                      child: Center(
+                        child: Text('$i',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              color: value == i ? scheme.onPrimary : scheme.onSurface,
+                              fontWeight: FontWeight.w600,
+                            )),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            Text(low, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+            const Spacer(),
+            Text(high, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+          ],
+        ),
+      ],
     );
   }
 }
