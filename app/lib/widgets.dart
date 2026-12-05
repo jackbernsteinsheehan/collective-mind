@@ -97,3 +97,30 @@ class ErrorBanner extends StatelessWidget {
     );
   }
 }
+
+/// Tappable card with a highlighted border when selected.
+class ChoiceCard extends StatelessWidget {
+  const ChoiceCard({super.key, required this.selected, required this.onTap, required this.child, this.color});
+  final bool selected;
+  final VoidCallback onTap;
+  final Widget child;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final accent = color ?? scheme.primary;
+    return Card(
+      color: selected ? accent.withValues(alpha: 0.08) : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: selected ? accent : scheme.outlineVariant, width: selected ? 2 : 1),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(padding: const EdgeInsets.all(14), child: child),
+      ),
+    );
+  }
+}

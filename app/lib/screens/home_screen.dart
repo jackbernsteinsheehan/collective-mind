@@ -7,7 +7,8 @@ import '../main.dart';
 import '../rounds.dart';
 import '../widgets.dart';
 import 'debate_screen.dart';
-import 'new_debate_screen.dart';
+import 'find_debate_screen.dart';
+import 'stances_screen.dart';
 
 enum _Bucket { yourTurn, waiting, scoring, finished }
 
@@ -22,6 +23,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final _me = supabase.auth.currentUser!.id;
   late Future<List<Map<String, dynamic>>> _debates = _load();
   String? _handle;
+  int? _rating;
+  Map<String, dynamic>? _waiting; // your open match request, if any
   RealtimeChannel? _channel;
   Timer? _poll;
 
@@ -35,11 +38,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _channel = supabase
         .channel('my-debates')
         .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'debates', callback: (_) => _refresh())
+        .onPostgresChanges(
+          event: PostgresChangeEvent.update,
+          schema: 'public',
+          table: 'match_requests',
+          callback: (payload) {
+            if (payload.newRecord['status'] == 'matched' && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('You\'ve got an opponent. Your opening is up.')),
+              );
+            }
+            _refresh();
+          },
+        )
         .subscribe();
     _startPolling();
-    supabase.from('profiles').select('handle').eq('id', _me).maybeSingle().then((p) {
-      if (mounted && p != null) setState(() => _handle = p['handle'] as String);
-    });
   }
 
   @override
@@ -67,12 +80,47 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<List<Map<String, dynamic>>> _load() async {
-    final rows = await supabase
-        .from('debates')
-        .select('id, status, current_round, created_at, issues(statement), turns(user_id, round), scores(user_id, total), '
-            'a:profiles!debates_user_a_fkey(id, handle), b:profiles!debates_user_b_fkey(id, handle)')
-        .order('created_at', ascending: false);
+    final (rows, waiting, profile) = await (
+      supabase
+          .from('debates')
+          .select('id, status, current_round, created_at, issues(statement), turns(user_id, round), '
+              'scores(user_id, total, rating_before, rating_after), peer_ratings(rater_id), '
+              'a:profiles!debates_user_a_fkey(id, handle), b:profiles!debates_user_b_fkey(id, handle)')
+          .order('created_at', ascending: false),
+      supabase
+          .from('match_requests')
+          .select('id, created_at, issues(statement)')
+          .eq('user_id', _me)
+          .eq('status', 'waiting')
+          .maybeSingle(),
+      supabase.from('profiles').select('handle, rating').eq('id', _me).maybeSingle(),
+    ).wait;
+    if (mounted) {
+      setState(() {
+        _waiting = waiting;
+        _handle = profile?['handle'] as String?;
+        _rating = (profile?['rating'] as num?)?.round();
+      });
+    }
     return List<Map<String, dynamic>>.from(rows);
+  }
+
+  Future<void> _cancelSearch() async {
+    try {
+      await supabase.rpc('cancel_match_request');
+    } on PostgrestException catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+    }
+    _refresh();
+  }
+
+  Future<void> _findDebate() async {
+    final result = await _open(const FindDebateScreen());
+    if (result == 'queued' && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('You\'re in the queue. The debate will show up here as soon as we find someone.'),
+      ));
+    }
   }
 
   Future<void> _refresh() async {
@@ -100,9 +148,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _open(Widget screen) async {
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
+  Future<Object?> _open(Widget screen) async {
+    final result = await Navigator.push<Object?>(context, MaterialPageRoute(builder: (_) => screen));
     _refresh();
+    return result;
   }
 
   @override
@@ -114,18 +163,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           PopupMenuButton<String>(
             icon: const Icon(Icons.account_circle_outlined),
             tooltip: 'Account',
-            onSelected: (_) => supabase.auth.signOut(),
+            onSelected: (value) {
+              if (value == 'views') {
+                _open(const StancesScreen());
+              } else {
+                supabase.auth.signOut();
+              }
+            },
             itemBuilder: (_) => [
-              if (_handle != null) PopupMenuItem(enabled: false, child: Text('Signed in as $_handle')),
+              if (_handle != null)
+                PopupMenuItem(
+                  enabled: false,
+                  child: Text('Signed in as $_handle${_rating != null ? ' · Rating $_rating' : ''}'),
+                ),
+              const PopupMenuItem(value: 'views', child: Text('Your views')),
               const PopupMenuItem(value: 'logout', child: Text('Log out')),
             ],
           ),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
-        icon: const Icon(Icons.add),
-        label: const Text('New debate'),
-        onPressed: () => _open(const NewDebateScreen()),
+        icon: const Icon(Icons.search_rounded),
+        label: const Text('Find a debate'),
+        onPressed: _waiting == null ? _findDebate : null,
       ),
       body: FutureBuilder(
         future: _debates,
@@ -140,22 +200,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           }
           if (!snap.hasData) return const Center(child: CircularProgressIndicator());
           final debates = snap.data!;
-          if (debates.isEmpty) {
+          if (debates.isEmpty && _waiting == null) {
             return EmptyState(
               icon: Icons.forum_outlined,
               title: 'No debates yet',
-              message: 'Pick an issue, choose your side, and challenge someone by their handle.',
-              action: FilledButton(
-                onPressed: () => _open(const NewDebateScreen()),
-                child: const Text('Start your first debate'),
-              ),
+              message: 'We\'ll match you with someone who disagrees with you on a statement you took a side on.',
+              action: FilledButton(onPressed: _findDebate, child: const Text('Find your first debate')),
             );
           }
 
           const titles = {
             _Bucket.yourTurn: 'Your turn',
             _Bucket.waiting: 'Waiting for opponent',
-            _Bucket.scoring: 'Being scored',
+            _Bucket.scoring: 'Waiting for results',
             _Bucket.finished: 'Finished',
           };
           return RefreshIndicator(
@@ -163,6 +220,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
               children: [
+                if (_waiting != null) ...[
+                  const SizedBox(height: 8),
+                  _SearchingCard(request: _waiting!, onCancel: _cancelSearch),
+                ],
                 for (final bucket in _Bucket.values)
                   if (debates.any((d) => _bucket(d) == bucket)) ...[
                     Padding(padding: const EdgeInsets.fromLTRB(4, 16, 4, 8), child: Overline(titles[bucket]!)),
@@ -193,14 +254,14 @@ class _DebateCard extends StatelessWidget {
   final bool highlight;
   final VoidCallback onTap;
 
-  String get _status {
+  String _status(String opponent) {
     switch (debate['status']) {
       case 'active':
         final r = debate['current_round'] as int;
         return 'Step ${r + 1} of ${rounds.length} · ${rounds[r].label}';
       case 'awaiting_score':
       case 'scoring':
-        return 'The judge is reading it';
+        return iRated(debate, me) ? 'The judge is reading it' : 'The judge is reading it · rate $opponent while you wait';
       case 'scored':
         return 'Results are in';
       case 'forfeited':
@@ -223,6 +284,9 @@ class _DebateCard extends StatelessWidget {
     final theme = Theme.of(context);
     final myTotal = (mine['total'] as num).toDouble();
     final theirTotal = (theirs['total'] as num).toDouble();
+    final before = mine['rating_before'] as num?;
+    final after = mine['rating_after'] as num?;
+    final delta = before != null && after != null ? (after - before).round() : null;
     final (String label, Color color) = myTotal > theirTotal
         ? ('Won', const Color(0xFF15803D))
         : myTotal < theirTotal
@@ -245,6 +309,11 @@ class _DebateCard extends StatelessWidget {
               const TextSpan(text: '  –  '),
               TextSpan(text: theirTotal.toStringAsFixed(1), style: const TextStyle(fontWeight: FontWeight.w700)),
               TextSpan(text: ' $opponent'),
+              if (delta != null)
+                TextSpan(
+                  text: '   ${delta >= 0 ? '+' : '−'}${delta.abs()} rating',
+                  style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                ),
             ]),
             style: theme.textTheme.bodyMedium,
             overflow: TextOverflow.ellipsis,
@@ -302,9 +371,49 @@ class _DebateCard extends StatelessWidget {
                 const SizedBox(height: 8),
               ],
               _result(context, opponent as String) ??
-                  Text(_status, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+                  Text(_status(opponent), style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Whether you've submitted your peer rating (RLS only returns your own).
+bool iRated(Map<String, dynamic> debate, String me) =>
+    (debate['peer_ratings'] as List? ?? const []).any((r) => r['rater_id'] == me);
+
+class _SearchingCard extends StatelessWidget {
+  const _SearchingCard({required this.request, required this.onCancel});
+  final Map<String, dynamic> request;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final statement = (request['issues'] as Map?)?['statement'] as String?;
+    return Card(
+      color: theme.colorScheme.primaryContainer.withValues(alpha: 0.5),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+        child: Row(
+          children: [
+            const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2.5)),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Looking for an opponent', style: theme.textTheme.titleSmall),
+                  const SizedBox(height: 2),
+                  Text(statement ?? 'Any statement you took a side on',
+                      style: theme.textTheme.bodySmall, maxLines: 2, overflow: TextOverflow.ellipsis),
+                ],
+              ),
+            ),
+            TextButton(onPressed: onCancel, child: const Text('Cancel')),
+          ],
         ),
       ),
     );
